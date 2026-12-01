@@ -12,7 +12,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
-from collector import CameraHealth, PhotoStore
+from collector import CameraHealth, Clock, PhotoStore
 
 
 def jpeg(width, height, color=(20, 40, 60)) -> bytes:
@@ -195,13 +195,14 @@ class PhotoStoreTest(unittest.TestCase):
             self.assertEqual(record["label"], "cat")
             saved.append(record)
         live = PhotoStore._latest_map_unlocked()
+        live_auto = [record["id"] for record in saved if record["id"] in live]
         self.assertLessEqual(PhotoStore._count, 40)
-        self.assertEqual(PhotoStore._count, len(live))
+        self.assertEqual(PhotoStore._count, len(live_auto))
+        self.assertLess(PhotoStore._count, len(live))
         self.assertIn(keeper["id"], live)
         self.assertIn(manual["id"], live)
         self.assertTrue((PhotoStore.root / keeper["files"]["full"]).is_file())
         self.assertTrue((PhotoStore.root / manual["files"]["crop"]).is_file())
-        live_auto = [record["id"] for record in saved if record["id"] in live]
         self.assertEqual(live_auto, [record["id"] for record in saved[-len(live_auto) :]])
         self.assertNotIn(saved[0]["id"], live)
         self.assertIn(saved[-1]["id"], live)
@@ -214,7 +215,7 @@ class PhotoStoreTest(unittest.TestCase):
         raw = self.lines()
         self.assertGreater(len(raw), len(live))
         self.assertTrue(any(row.get("deleted") and row.get("id") == saved[0]["id"] for row in raw))
-        self.assertEqual(PhotoStore._bytes, sum(row["bytes"] for row in live.values()))
+        self.assertEqual(PhotoStore._bytes, sum(live[item]["bytes"] for item in live_auto))
         with zipfile.ZipFile(io.BytesIO(PhotoStore.export_zip(False))) as archive:
             exported = [json.loads(line) for line in archive.read("manifest.jsonl").decode().splitlines()]
         exported_ids = {row["id"] for row in exported}
@@ -223,6 +224,7 @@ class PhotoStoreTest(unittest.TestCase):
         self.assertNotIn(manual["id"], exported_ids)
         summary = PhotoStore.summary()
         self.assertEqual(summary["auto"]["photos"], PhotoStore._count)
+        self.assertEqual(summary["auto"]["total_photos"], len(live))
         self.assertEqual(summary["auto"]["cooldown_s"], 0)
         self.assertEqual(summary["auto"]["last"]["id"], saved[-1]["id"])
 
@@ -240,17 +242,31 @@ class PhotoStoreTest(unittest.TestCase):
         self.assertFalse((PhotoStore.root / first["files"]["full"]).exists())
         self.assertGreater(len(self.lines()), PhotoStore._count)
 
-    def test_labelled_photos_are_not_pruned(self):
+    def test_manual_and_labelled_photos_stay_out_of_the_auto_budget(self):
         PhotoStore.max_photos = 1
         PhotoStore.max_disk_mb = 0
-        keeper = PhotoStore.save_negative(jpeg(8, 8), lighting="lamp")
-        refused = PhotoStore.save_auto(
-            jpeg(8, 8),
-            {"confidence": 0.9, "bounding_box_xyxy": (0, 0, 4, 4)},
-        )
-        self.assertIsNone(refused)
-        self.assertIn(keeper["id"], PhotoStore._latest_map_unlocked())
-        self.assertTrue((PhotoStore.root / keeper["files"]["full"]).is_file())
+        negative = PhotoStore.save_negative(jpeg(8, 8), lighting="lamp")
+        PhotoStore._last_save_at = 0
+        manual = self.save_cat()
+        self.assertEqual(PhotoStore._count, 0)
+        first = PhotoStore.save_auto(jpeg(8, 8), {"confidence": 0.9, "bounding_box_xyxy": (0, 0, 4, 4)})
+        self.assertIsNotNone(first)
+        self.assertEqual(PhotoStore._count, 1)
+        labelled = PhotoStore.label_capture(first["id"], "grey", "day")
+        self.assertEqual(labelled["class"], "grey")
+        self.assertEqual(PhotoStore._count, 0)
+        second = PhotoStore.save_auto(jpeg(8, 8), {"confidence": 0.95, "bounding_box_xyxy": (0, 0, 4, 4)})
+        self.assertIsNotNone(second)
+        live = PhotoStore._latest_map_unlocked()
+        self.assertIn(negative["id"], live)
+        self.assertIn(manual["id"], live)
+        self.assertIn(first["id"], live)
+        self.assertTrue(live[first["id"]]["files"]["full"].startswith("grey/"))
+        self.assertTrue((PhotoStore.root / live[first["id"]]["files"]["full"]).is_file())
+        summary = PhotoStore.summary()
+        self.assertEqual(summary["auto"]["photos"], 1)
+        self.assertEqual(summary["auto"]["total_photos"], 4)
+        self.assertEqual(summary["auto"]["disk_bytes"], second["bytes"])
 
     def test_camera_gap_is_logged_once_and_then_recovers(self):
         CameraHealth.start(0, "2026-11-15T19:11:30+01:00")
@@ -281,6 +297,55 @@ class PhotoStoreTest(unittest.TestCase):
         finally:
             os_environ.pop("CAT_COOLDOWN_S", None)
             os_environ.pop("CAT_AUTO", None)
+
+    def test_invalid_auto_value_does_not_change_the_mode(self):
+        PhotoStore.auto_enabled = True
+        for bad in ("banana", "yes", 1, 0, None, {"enabled": True}):
+            self.assertIsNone(PhotoStore.parse_enabled(bad))
+            self.assertEqual(PhotoStore.try_set_auto(bad), "Auto-capture needs true or false.")
+            self.assertTrue(PhotoStore.auto_enabled)
+        self.assertIsNone(PhotoStore.try_set_auto(False))
+        self.assertFalse(PhotoStore.auto_enabled)
+        self.assertIsNone(PhotoStore.try_set_auto("on"))
+        self.assertTrue(PhotoStore.auto_enabled)
+        self.assertIsNone(PhotoStore.try_set_auto("0"))
+        self.assertFalse(PhotoStore.auto_enabled)
+
+    def test_timestamps_use_berlin_and_still_read_utc_lines(self):
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+
+        berlin = ZoneInfo("Europe/Berlin")
+        Clock.use("Europe/Berlin")
+        Clock._override = lambda: datetime(2026, 12, 1, 18, 30, tzinfo=timezone.utc).astimezone(berlin)
+        self.assertEqual(Clock.stamp(), "2026-12-01T19:30:00+01:00")
+        record = PhotoStore.save_negative(jpeg(8, 8), lighting="day")
+        self.assertEqual(record["timestamp"], "2026-12-01T19:30:00+01:00")
+        Clock._override = lambda: datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc).astimezone(berlin)
+        self.assertEqual(Clock.stamp(), "2026-07-01T14:00:00+02:00")
+        old = {
+            "id": "oldutc",
+            "timestamp": "2026-11-15T18:00:00.123456+00:00",
+            "label": "cat",
+            "confidence": 0.5,
+            "bbox": [0, 0, 1, 1],
+            "lighting": "day",
+            "class": None,
+            "source": "auto",
+            "bytes": 12,
+            "files": {"full": "uncertain/oldutc-full.jpg", "crop": None, "debug": None},
+        }
+        with (PhotoStore.root / "manifest.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(old) + "\n")
+        PhotoStore.rebuild_index()
+        live = PhotoStore._latest_map_unlocked()
+        self.assertEqual(live["oldutc"]["timestamp"], old["timestamp"])
+        self.assertIn(record["id"], live)
+        self.assertEqual(PhotoStore._count, 1)
+        self.assertLess(
+            PhotoStore._stamp_key(old["timestamp"]),
+            PhotoStore._stamp_key("2026-12-01T19:30:00+01:00"),
+        )
 
     def test_paths_cannot_escape_the_photo_root(self):
         self.assertIsNone(PhotoStore._safe_path(PhotoStore.root, "../secret.jpg"))

@@ -170,9 +170,11 @@ function showAuto(summary) {
   const maxPhotos = Number(auto.max_photos) || 0;
   const diskMb = (Number(auto.disk_bytes) || 0) / (1024 * 1024);
   const maxDisk = Number(auto.max_disk_mb) || 0;
+  const total = Number(auto.total_photos) || 0;
+  const budget = `${photos}/${maxPhotos} auto, ${total} total, ${diskMb.toFixed(1)}/${maxDisk} MB auto`;
   autoState.textContent = autoEnabled
-    ? `On. Cat only, confidence ≥ ${auto.threshold}, every ${auto.cooldown_s} s. ${photos}/${maxPhotos} photos, ${diskMb.toFixed(1)}/${maxDisk} MB.`
-    : `Off. Turn on to save a cat about every ${auto.cooldown_s || 0.5} s.`;
+    ? `On. Cat only, confidence ≥ ${auto.threshold}, every ${auto.cooldown_s} s. ${budget}.`
+    : `Off. Turn on to save a cat about every ${auto.cooldown_s || 0.5} s. ${budget}.`;
   autoToggle.textContent = autoEnabled ? "Turn off" : "Turn on";
   const last = auto.last;
   if (!last || !last.id) {

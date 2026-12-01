@@ -15,10 +15,56 @@ import threading
 import time
 import zipfile
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PIL import Image
+
+
+class Clock:
+    """Local timestamps with an explicit offset. Default is Europe/Berlin, DST included."""
+
+    name = "Europe/Berlin"
+    _zone = None
+    _fallback = False
+    _override = None
+
+    @staticmethod
+    def use(name: str | None) -> str:
+        Clock.name = (name or "Europe/Berlin").strip() or "Europe/Berlin"
+        Clock._zone, Clock._fallback = Clock._resolve(Clock.name)
+        return Clock.name
+
+    @staticmethod
+    def zone():
+        if Clock._zone is None:
+            Clock.use(Clock.name)
+        return Clock._zone
+
+    @staticmethod
+    def now() -> datetime:
+        if Clock._override is not None:
+            return Clock._override()
+        return datetime.now(Clock.zone())
+
+    @staticmethod
+    def stamp() -> str:
+        return Clock.now().isoformat(timespec="seconds")
+
+    @staticmethod
+    def _resolve(name: str):
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            return ZoneInfo(name), False
+        except ZoneInfoNotFoundError:
+            pass
+        try:
+            import tzdata  # noqa: F401  # IANA data when the container has no system tzdata
+
+            return ZoneInfo(name), False
+        except Exception:
+            return timezone.utc, True
 
 
 class PhotoStore:
@@ -39,6 +85,7 @@ class PhotoStore:
         "max_photos": 300,
         "max_disk_mb": 200,
         "camera_gap_s": 30,
+        "timezone": "Europe/Berlin",
     }
     QUEUE_SIZE = 2
 
@@ -49,6 +96,7 @@ class PhotoStore:
     max_photos = 300
     max_disk_mb = 200
     camera_gap_s = 30
+    timezone = "Europe/Berlin"
     _last_save_at = 0.0
     _last_auto_at = -1e9
     _prev_auto_at = -1e9
@@ -81,6 +129,8 @@ class PhotoStore:
         PhotoStore._auto = deque()
         PhotoStore._jobs = queue.Queue(maxsize=PhotoStore.QUEUE_SIZE)
         PhotoStore._now = time.monotonic
+        Clock._override = None
+        Clock.use(PhotoStore.timezone)
         CameraHealth.reset(PhotoStore.camera_gap_s)
         PhotoStore.ensure_dirs()
         PhotoStore.rebuild_index()
@@ -100,6 +150,28 @@ class PhotoStore:
             with PhotoStore._lock:
                 PhotoStore._lighting = tag
         return PhotoStore._lighting
+
+    @staticmethod
+    def parse_enabled(value):
+        """True, False, or None when the value is not a recognised on/off."""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"1", "true", "on"}:
+                return True
+            if text in {"0", "false", "off"}:
+                return False
+        return None
+
+    @staticmethod
+    def try_set_auto(value) -> str | None:
+        """Apply a toggle value. Returns an error and leaves the flag unchanged when it is invalid."""
+        parsed = PhotoStore.parse_enabled(value)
+        if parsed is None:
+            return "Auto-capture needs true or false."
+        PhotoStore.auto_enabled = parsed
+        return None
 
     @staticmethod
     def lighting_from(message) -> str | None:
@@ -270,6 +342,8 @@ class PhotoStore:
                 moved[kind] = dest_rel
             if latest.get("class") == class_name and latest.get("lighting") == chosen and latest.get("files") == moved:
                 return latest
+            if latest.get("source") == "auto" and latest.get("class") not in PhotoStore.CLASSES:
+                PhotoStore._release_budget(latest.get("bytes"))
             PhotoStore._auto = deque(item for item in PhotoStore._auto if item["id"] != capture_id)
             record = {
                 "id": capture_id,
@@ -311,8 +385,9 @@ class PhotoStore:
                 "cooldown_s": PhotoStore.cooldown_s,
                 "max_photos": PhotoStore.max_photos,
                 "max_disk_mb": PhotoStore.max_disk_mb,
-                "photos": photos,
-                "disk_bytes": disk_bytes,
+            "photos": photos,
+            "total_photos": len(rows),
+            "disk_bytes": disk_bytes,
                 "dropped": dropped,
                 "last": last_auto,
             },
@@ -495,14 +570,14 @@ class PhotoStore:
             PhotoStore._count = 0
             PhotoStore._bytes = 0
             PhotoStore._auto = deque()
-            rows.sort(key=lambda row: row.get("timestamp") or "")
+            rows.sort(key=lambda row: PhotoStore._stamp_key(row.get("timestamp")))
             for row in rows:
                 size = row.get("bytes")
                 if not isinstance(size, int) or size < 0:
                     size = PhotoStore._file_size(row.get("files") or {})
-                PhotoStore._count += 1
-                PhotoStore._bytes += size
                 if row.get("source") == "auto" and row.get("class") not in PhotoStore.CLASSES:
+                    PhotoStore._count += 1
+                    PhotoStore._bytes += size
                     PhotoStore._auto.append({
                         "id": row["id"],
                         "bytes": size,
@@ -566,7 +641,7 @@ class PhotoStore:
         if not victims:
             return []
         doomed = []
-        now = datetime.now().astimezone().isoformat()
+        now = Clock.stamp()
         path = PhotoStore.root / "manifest.jsonl"
         with path.open("a", encoding="utf-8") as handle:
             for item in victims:
@@ -588,6 +663,21 @@ class PhotoStore:
                 path.unlink()
             except FileNotFoundError:
                 pass
+
+    @staticmethod
+    def _release_budget(size) -> None:
+        """Drop one unlabelled auto capture from the running totals. Caller holds the lock."""
+        PhotoStore._count = max(0, PhotoStore._count - 1)
+        if isinstance(size, int) and size > 0:
+            PhotoStore._bytes = max(0, PhotoStore._bytes - size)
+
+    @staticmethod
+    def _stamp_key(text: str | None) -> datetime:
+        """Order old UTC lines and new Berlin lines by instant, not by the offset text."""
+        try:
+            return datetime.fromisoformat(text or "")
+        except (TypeError, ValueError):
+            return datetime.min.replace(tzinfo=timezone.utc)
 
     @staticmethod
     def _file_size(files: dict) -> int:
@@ -620,15 +710,20 @@ class PhotoStore:
             "CAT_MAX_PHOTOS": "max_photos",
             "CAT_MAX_DISK_MB": "max_disk_mb",
             "CAT_CAMERA_GAP_S": "camera_gap_s",
+            "CAT_TIMEZONE": "timezone",
         }
         found = {names[key]: os.environ[key] for key in names if key in os.environ and os.environ[key] != ""}
         PhotoStore._apply_config_map(found)
 
     @staticmethod
     def _apply_config_map(values: dict) -> None:
-        flags = {"1", "true", "yes", "on"}
         if "auto_enabled" in values:
-            PhotoStore.auto_enabled = str(values["auto_enabled"]).strip().lower() in flags
+            parsed = PhotoStore.parse_enabled(values["auto_enabled"])
+            if parsed is not None:
+                PhotoStore.auto_enabled = parsed
+        if "timezone" in values and str(values["timezone"]).strip():
+            PhotoStore.timezone = str(values["timezone"]).strip()
+            Clock.use(PhotoStore.timezone)
         for name in ("confidence", "cooldown_s", "camera_gap_s", "max_disk_mb"):
             if name in values:
                 try:
@@ -657,7 +752,7 @@ class PhotoStore:
         if class_name is not None and class_name not in PhotoStore.CLASSES:
             raise ValueError("class required")
         PhotoStore.ensure_dirs()
-        now = datetime.now().astimezone()
+        now = Clock.now()
         capture_id = PhotoStore._new_id(now)
         files = {
             "full": PhotoStore._dump(directory, capture_id, "full", full),
@@ -667,7 +762,7 @@ class PhotoStore:
         size = len(full) + len(crop or b"") + len(debug or b"")
         record = {
             "id": capture_id,
-            "timestamp": now.isoformat(),
+            "timestamp": now.isoformat(timespec="seconds"),
             "label": label,
             "confidence": confidence,
             "bbox": bbox,
@@ -678,8 +773,9 @@ class PhotoStore:
             "files": files,
         }
         PhotoStore._append_unlocked(record)
-        PhotoStore._count += 1
-        PhotoStore._bytes += size
+        if source == "auto" and class_name not in PhotoStore.CLASSES:
+            PhotoStore._count += 1
+            PhotoStore._bytes += size
         return record
 
     @staticmethod

@@ -8,7 +8,6 @@ import io
 import sys
 import threading
 import time
-from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -19,7 +18,7 @@ from arduino.app_bricks.video_objectdetection import VideoObjectDetection
 from arduino.app_utils.image import draw_bounding_boxes
 from fastapi.responses import Response
 
-from collector import CameraHealth, PhotoStore
+from collector import CameraHealth, Clock, PhotoStore
 
 # The brick constructs the default Camera() itself. This app does not call
 # capture(): on app-cli 0.14.1 that method takes no arguments and holds the
@@ -41,7 +40,7 @@ class CatApp:
         one cat save and returns; the manual path stays at about one save per second.
         """
         now = time.monotonic()
-        wall = datetime.now().astimezone().isoformat()
+        wall = Clock.stamp()
         for line in CameraHealth.note_detection(now, wall):
             print(line, flush=True)
         if frame is None or not isinstance(detections, dict):
@@ -100,7 +99,7 @@ class CatApp:
     @staticmethod
     def poll_camera():
         now = time.monotonic()
-        wall = datetime.now().astimezone().isoformat()
+        wall = Clock.stamp()
         try:
             has_preview = CatApp.preview_jpeg() is not None
         except Exception as exc:
@@ -183,14 +182,14 @@ class CatApp:
     @staticmethod
     def on_set_auto(sid, data):
         enabled = data.get("enabled") if isinstance(data, dict) else data
-        if isinstance(enabled, str):
-            enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
-        elif not isinstance(enabled, bool):
-            ui.send_message("status", "Auto-capture needs true or false.", room=sid)
+        error = PhotoStore.try_set_auto(enabled)
+        if error:
+            print(f"{Clock.stamp()} warning: auto-capture rejected {enabled!r}: {error}", flush=True)
+            ui.send_message("status", error, room=sid)
+            ui.send_message("summary", PhotoStore.summary(), room=sid)
             return
-        PhotoStore.auto_enabled = enabled
-        state = "on" if enabled else "off"
-        print(f"{datetime.now().astimezone().isoformat()} auto-capture {state}", flush=True)
+        state = "on" if PhotoStore.auto_enabled else "off"
+        print(f"{Clock.stamp()} auto-capture {state}", flush=True)
         ui.send_message("status", f"Auto-capture {state}.", room=sid)
         ui.send_message("summary", PhotoStore.summary(), room=sid)
 
@@ -327,7 +326,7 @@ def _watch() -> None:
 
 PhotoStore.ensure_dirs()
 PhotoStore.rebuild_index()
-CameraHealth.start(time.monotonic(), datetime.now().astimezone().isoformat())
+CameraHealth.start(time.monotonic(), Clock.stamp())
 threading.Thread(target=_auto_worker, name="auto-capture", daemon=True).start()
 detection.on_detect_all(CatApp.on_detections)
 ui.on_connect(CatApp.on_connect)

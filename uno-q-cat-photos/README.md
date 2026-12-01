@@ -59,7 +59,7 @@ Turn it on from the page when the camera can be left running in daylight. There 
 
 Each saved shot is the brick's latest preview JPEG (the same frame the callback already received; `Camera.capture()` is not called), plus a crop of the highest-confidence cat box. It lands in `uncertain/` with `class` null, `label` `cat`, and `source` `auto`, so it can be sorted later and is not training data until you label it. Labelling clears it from the prune list. Photos you labelled, and shots taken with auto-capture off, are never deleted to free space.
 
-The storage guard keeps a running photo count and byte total. It does not rescan the directory or rewrite the manifest on each save. When a save would pass the cap, the oldest `source: auto` shots that are still unlabelled are removed in one batch (files deleted, and a `deleted` line appended per id). Defaults are 300 photos and 200 MB, which is a few minutes of a cat sitting in frame at two saves a second.
+The storage guard keeps a running count and byte total of unlabelled auto shots only. Manual negatives, session captures, and anything you have labelled do not count toward the cap and are never deleted to free space. It does not rescan the directory or rewrite the manifest on each save. When a new auto save would pass the cap, the oldest unlabelled `source: auto` shots are removed in one batch (files deleted, and a `deleted` line appended per id). Defaults are 300 auto photos and 200 MB of those files. `/summary` reports that auto count as `auto.photos` and every capture, including manual ones, as `auto.total_photos`.
 
 Settings live in `config.yaml` next to `app.yaml` (unknown keys in `app.yaml` are rejected by the CLI). Environment variables override the file:
 
@@ -71,6 +71,7 @@ Settings live in `config.yaml` next to `app.yaml` (unknown keys in `app.yaml` ar
 | max photos | 300 | `CAT_MAX_PHOTOS` |
 | disk budget | 200 MB | `CAT_MAX_DISK_MB` |
 | camera gap | 30 s | `CAT_CAMERA_GAP_S` |
+| timezone | Europe/Berlin | `CAT_TIMEZONE` |
 
 `0` for the photo cap or the disk budget means that limit is not applied.
 
@@ -111,7 +112,7 @@ uno-q-cat-photos/
 
 Each auto-saved cat writes three JPEGs next to each other: `*-full.jpg` (the preview frame), `*-crop.jpg` (the box, clamped to the frame), and `*-debug.jpg` (the preview with boxes drawn). A manual negative writes `*-full.jpg` only.
 
-`manifest.jsonl` is an append-only log. One JSON line per capture, then another line when it is labelled. Fields: `timestamp` (ISO 8601 with the board's zone offset), `label` (`cat` or `negative`), `confidence`, `bbox` (`[x1, y1, x2, y2]` in preview pixels, or null), `lighting`, `class` (null until Grey / Black / Not a cat), and `files` (paths relative to `photos/`). A label is refused unless `class` is `grey`, `black`, or `negative`. The latest line for an id is the one that counts.
+`manifest.jsonl` is an append-only log. One JSON line per capture, then another line when it is labelled. Fields: `timestamp` (ISO 8601 in Europe/Berlin with the numeric offset, for example `2026-12-01T19:30:00+01:00`; summer time is `+02:00`), `label` (`cat` or `negative`), `confidence`, `bbox` (`[x1, y1, x2, y2]` in preview pixels, or null), `lighting`, `class` (null until Grey / Black / Not a cat), and `files` (paths relative to `photos/`). Older lines stamped in UTC are still read. A label is refused unless `class` is `grey`, `black`, or `negative`. The latest line for an id is the one that counts. The same clock is used for `/summary`, the camera log, and the times shown on the page. If the container has no timezone data, the app tries the `tzdata` package and otherwise stamps an explicit `+00:00`.
 
 ## Boxes and the preview
 
