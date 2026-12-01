@@ -76,6 +76,9 @@ class PhotoStore:
     LIGHTING = ("day", "lamp", "low", "other")
     INTERVAL_S = 1.0
     KINDS = ("full", "crop", "debug")
+    # App-initiated cat shots. auto is the daytime toggle; auto_candidate is the
+    # labelling flow that still saves a cat about once a second while the toggle is off.
+    AUTOMATIC = ("auto", "auto_candidate")
     # About two saves a second while a cat stays in frame. 300 shots is a few
     # minutes of that, and 200 MB is the backstop if the JPEGs run large.
     DEFAULTS = {
@@ -260,19 +263,21 @@ class PhotoStore:
             now = time.monotonic()
             if now - PhotoStore._last_save_at < PhotoStore.INTERVAL_S:
                 return None
-            record = PhotoStore._write_capture(
+            record, doomed = PhotoStore._accept_automatic(
                 directory=PhotoStore.UNCERTAIN,
                 label="cat",
                 confidence=confidence,
                 bbox=bbox,
-                class_name=None,
                 full=frame,
                 crop=crop,
                 debug=debug_jpeg,
+                source="auto_candidate",
             )
-            PhotoStore._last_save_at = now
-            PhotoStore._last_frame = frame
-            return record
+            if record is not None:
+                PhotoStore._last_save_at = now
+                PhotoStore._last_frame = frame
+        PhotoStore._unlink(doomed)
+        return record
 
     @staticmethod
     def save_negative(frame: bytes | None, lighting: str | None = None) -> dict | None:
@@ -342,7 +347,7 @@ class PhotoStore:
                 moved[kind] = dest_rel
             if latest.get("class") == class_name and latest.get("lighting") == chosen and latest.get("files") == moved:
                 return latest
-            if latest.get("source") == "auto" and latest.get("class") not in PhotoStore.CLASSES:
+            if PhotoStore.budget_kind(latest):
                 PhotoStore._release_budget(latest.get("bytes"))
             PhotoStore._auto = deque(item for item in PhotoStore._auto if item["id"] != capture_id)
             record = {
@@ -353,7 +358,7 @@ class PhotoStore:
                 "bbox": latest.get("bbox"),
                 "lighting": chosen,
                 "class": class_name,
-                "source": latest.get("source") or "manual",
+                "source": latest.get("source") or "auto_candidate",
                 "bytes": latest.get("bytes"),
                 "files": moved,
             }
@@ -374,6 +379,7 @@ class PhotoStore:
             photos = PhotoStore._count
             disk_bytes = PhotoStore._bytes
             dropped = PhotoStore._dropped
+            candidates = sum(1 for item in PhotoStore._auto if item.get("source") != "auto")
             last_auto = dict(PhotoStore._last_auto) if PhotoStore._last_auto else None
         return {
             "counts": counts,
@@ -385,9 +391,10 @@ class PhotoStore:
                 "cooldown_s": PhotoStore.cooldown_s,
                 "max_photos": PhotoStore.max_photos,
                 "max_disk_mb": PhotoStore.max_disk_mb,
-            "photos": photos,
-            "total_photos": len(rows),
-            "disk_bytes": disk_bytes,
+                "photos": photos,
+                "candidates": candidates,
+                "total_photos": len(rows),
+                "disk_bytes": disk_bytes,
                 "dropped": dropped,
                 "last": last_auto,
             },
@@ -529,29 +536,18 @@ class PhotoStore:
         except (TypeError, ValueError):
             confidence = None
         bbox = [float(box[0]), float(box[1]), float(box[2]), float(box[3])]
-        incoming = len(frame) + len(crop) + len(debug_jpeg or b"")
         with PhotoStore._lock:
-            victims, room = PhotoStore._plan_prune(1, incoming)
-            doomed = PhotoStore._commit_deletions(victims)
-            if not room:
-                record = None
-            else:
-                record = PhotoStore._write_capture(
-                    directory=PhotoStore.UNCERTAIN,
-                    label="cat",
-                    confidence=confidence,
-                    bbox=bbox,
-                    class_name=None,
-                    full=frame,
-                    crop=crop,
-                    debug=debug_jpeg,
-                    source="auto",
-                )
-                PhotoStore._auto.append({
-                    "id": record["id"],
-                    "bytes": record["bytes"],
-                    "files": dict(record["files"]),
-                })
+            record, doomed = PhotoStore._accept_automatic(
+                directory=PhotoStore.UNCERTAIN,
+                label="cat",
+                confidence=confidence,
+                bbox=bbox,
+                full=frame,
+                crop=crop,
+                debug=debug_jpeg,
+                source="auto",
+            )
+            if record is not None:
                 PhotoStore._last_auto = {
                     "id": record["id"],
                     "timestamp": record["timestamp"],
@@ -561,6 +557,65 @@ class PhotoStore:
                 }
         PhotoStore._unlink(doomed)
         return record
+
+    @staticmethod
+    def budget_kind(row: dict | None) -> str | None:
+        """Why an unlabelled row counts toward the cap, or None if it must be kept.
+
+        `auto` is the daytime toggle. `auto_candidate` is a cat the labelling flow saved
+        on its own. A user negative has class `negative`. An old line with source manual
+        or no source, class null, label cat, and a file under uncertain/ is the same
+        labelling-flow save from before this field existed.
+        """
+        if not isinstance(row, dict) or row.get("class") in PhotoStore.CLASSES:
+            return None
+        source = row.get("source")
+        if source == "auto":
+            return "auto"
+        if source == "auto_candidate":
+            return "auto_candidate"
+        if source not in (None, "manual") or row.get("label") != "cat":
+            return None
+        full = (row.get("files") or {}).get("full") or ""
+        if isinstance(full, str) and (full.startswith("uncertain/") or full == ""):
+            return "auto_candidate"
+        return None
+
+    @staticmethod
+    def _accept_automatic(
+        directory: str,
+        label: str,
+        confidence: float | None,
+        bbox: list | None,
+        full: bytes,
+        crop: bytes,
+        debug: bytes | None,
+        source: str,
+    ) -> tuple[dict | None, list]:
+        """Prune, then write one app-initiated capture. Caller holds the lock."""
+        incoming = len(full) + len(crop) + len(debug or b"")
+        victims, room = PhotoStore._plan_prune(1, incoming)
+        doomed = PhotoStore._commit_deletions(victims)
+        if not room:
+            return None, doomed
+        record = PhotoStore._write_capture(
+            directory=directory,
+            label=label,
+            confidence=confidence,
+            bbox=bbox,
+            class_name=None,
+            full=full,
+            crop=crop,
+            debug=debug,
+            source=source,
+        )
+        PhotoStore._auto.append({
+            "id": record["id"],
+            "bytes": record["bytes"],
+            "files": dict(record["files"]),
+            "source": source,
+        })
+        return record, doomed
 
     @staticmethod
     def rebuild_index() -> None:
@@ -575,13 +630,15 @@ class PhotoStore:
                 size = row.get("bytes")
                 if not isinstance(size, int) or size < 0:
                     size = PhotoStore._file_size(row.get("files") or {})
-                if row.get("source") == "auto" and row.get("class") not in PhotoStore.CLASSES:
+                kind = PhotoStore.budget_kind(row)
+                if kind:
                     PhotoStore._count += 1
                     PhotoStore._bytes += size
                     PhotoStore._auto.append({
                         "id": row["id"],
                         "bytes": size,
                         "files": dict(row.get("files") or {}),
+                        "source": kind,
                     })
 
     @staticmethod
@@ -773,7 +830,7 @@ class PhotoStore:
             "files": files,
         }
         PhotoStore._append_unlocked(record)
-        if source == "auto" and class_name not in PhotoStore.CLASSES:
+        if source in PhotoStore.AUTOMATIC and class_name not in PhotoStore.CLASSES:
             PhotoStore._count += 1
             PhotoStore._bytes += size
         return record

@@ -36,8 +36,9 @@ class CatApp:
         """One callback for the whole frame. The parameter name `frame` is what the brick looks for.
 
         on_detect("cat") holds a per-label lock until it returns, and a second cat box in the
-        same frame is dropped. on_detect_all hands over every box at once. Auto-capture queues
-        one cat save and returns; the manual path stays at about one save per second.
+        same frame is dropped.         on_detect_all hands over every box at once. Auto-capture queues one cat
+        save and returns. With auto mode off, a cat is still saved about once a
+        second as an auto_candidate, which the storage guard can prune.
         """
         now = time.monotonic()
         wall = Clock.stamp()

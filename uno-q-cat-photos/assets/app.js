@@ -171,7 +171,8 @@ function showAuto(summary) {
   const diskMb = (Number(auto.disk_bytes) || 0) / (1024 * 1024);
   const maxDisk = Number(auto.max_disk_mb) || 0;
   const total = Number(auto.total_photos) || 0;
-  const budget = `${photos}/${maxPhotos} auto, ${total} total, ${diskMb.toFixed(1)}/${maxDisk} MB auto`;
+  const candidates = Number(auto.candidates) || 0;
+  const budget = `${photos}/${maxPhotos} automatic (${candidates} labelling), ${total} total, ${diskMb.toFixed(1)}/${maxDisk} MB`;
   autoState.textContent = autoEnabled
     ? `On. Cat only, confidence ≥ ${auto.threshold}, every ${auto.cooldown_s} s. ${budget}.`
     : `Off. Turn on to save a cat about every ${auto.cooldown_s || 0.5} s. ${budget}.`;

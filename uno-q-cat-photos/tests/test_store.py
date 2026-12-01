@@ -200,9 +200,10 @@ class PhotoStoreTest(unittest.TestCase):
         self.assertEqual(PhotoStore._count, len(live_auto))
         self.assertLess(PhotoStore._count, len(live))
         self.assertIn(keeper["id"], live)
-        self.assertIn(manual["id"], live)
+        self.assertNotIn(manual["id"], live)
+        self.assertEqual(manual["source"], "auto_candidate")
         self.assertTrue((PhotoStore.root / keeper["files"]["full"]).is_file())
-        self.assertTrue((PhotoStore.root / manual["files"]["crop"]).is_file())
+        self.assertFalse((PhotoStore.root / manual["files"]["crop"]).exists())
         self.assertEqual(live_auto, [record["id"] for record in saved[-len(live_auto) :]])
         self.assertNotIn(saved[0]["id"], live)
         self.assertIn(saved[-1]["id"], live)
@@ -242,31 +243,77 @@ class PhotoStoreTest(unittest.TestCase):
         self.assertFalse((PhotoStore.root / first["files"]["full"]).exists())
         self.assertGreater(len(self.lines()), PhotoStore._count)
 
-    def test_manual_and_labelled_photos_stay_out_of_the_auto_budget(self):
-        PhotoStore.max_photos = 1
+    def test_labelling_candidate_counts_and_is_pruned(self):
+        PhotoStore.max_photos = 2
         PhotoStore.max_disk_mb = 0
         negative = PhotoStore.save_negative(jpeg(8, 8), lighting="lamp")
-        PhotoStore._last_save_at = 0
-        manual = self.save_cat()
-        self.assertEqual(PhotoStore._count, 0)
-        first = PhotoStore.save_auto(jpeg(8, 8), {"confidence": 0.9, "bounding_box_xyxy": (0, 0, 4, 4)})
-        self.assertIsNotNone(first)
-        self.assertEqual(PhotoStore._count, 1)
-        labelled = PhotoStore.label_capture(first["id"], "grey", "day")
-        self.assertEqual(labelled["class"], "grey")
-        self.assertEqual(PhotoStore._count, 0)
-        second = PhotoStore.save_auto(jpeg(8, 8), {"confidence": 0.95, "bounding_box_xyxy": (0, 0, 4, 4)})
-        self.assertIsNotNone(second)
+        saved = []
+        for _ in range(3):
+            PhotoStore._last_save_at = 0
+            saved.append(self.save_cat())
+        self.assertTrue(all(record["source"] == "auto_candidate" and record["class"] is None for record in saved))
         live = PhotoStore._latest_map_unlocked()
+        self.assertNotIn(saved[0]["id"], live)
+        self.assertFalse((PhotoStore.root / saved[0]["files"]["full"]).exists())
+        self.assertIn(saved[-1]["id"], live)
+        self.assertLessEqual(PhotoStore._count, 2)
+        self.assertEqual(PhotoStore._count, sum(1 for record in saved if record["id"] in live))
         self.assertIn(negative["id"], live)
-        self.assertIn(manual["id"], live)
-        self.assertIn(first["id"], live)
-        self.assertTrue(live[first["id"]]["files"]["full"].startswith("grey/"))
-        self.assertTrue((PhotoStore.root / live[first["id"]]["files"]["full"]).is_file())
+        self.assertTrue((PhotoStore.root / negative["files"]["full"]).is_file())
+        self.assertEqual(PhotoStore.summary()["auto"]["candidates"], PhotoStore._count)
+        self.assertGreater(PhotoStore.summary()["auto"]["total_photos"], PhotoStore._count)
+
+    def test_labelled_candidate_leaves_the_budget_and_is_kept(self):
+        PhotoStore.max_photos = 1
+        PhotoStore.max_disk_mb = 0
+        negative = PhotoStore.save_negative(jpeg(8, 8), lighting="day")
+        PhotoStore._last_save_at = 0
+        candidate = self.save_cat()
+        self.assertEqual(PhotoStore._count, 1)
+        labelled = PhotoStore.label_capture(candidate["id"], "grey", "day")
+        self.assertEqual(labelled["class"], "grey")
+        self.assertEqual(labelled["source"], "auto_candidate")
+        self.assertEqual(PhotoStore._count, 0)
+        PhotoStore._last_save_at = 0
+        newer = self.save_cat()
+        self.assertIsNotNone(newer)
+        live = PhotoStore._latest_map_unlocked()
+        self.assertIn(candidate["id"], live)
+        self.assertTrue(live[candidate["id"]]["files"]["full"].startswith("grey/"))
+        self.assertTrue((PhotoStore.root / live[candidate["id"]]["files"]["full"]).is_file())
+        self.assertIn(negative["id"], live)
+        self.assertIn(newer["id"], live)
         summary = PhotoStore.summary()
         self.assertEqual(summary["auto"]["photos"], 1)
-        self.assertEqual(summary["auto"]["total_photos"], 4)
-        self.assertEqual(summary["auto"]["disk_bytes"], second["bytes"])
+        self.assertEqual(summary["auto"]["candidates"], 1)
+        self.assertEqual(summary["auto"]["total_photos"], 3)
+
+    def test_old_manual_unlabelled_cat_counts_as_a_candidate(self):
+        PhotoStore.max_photos = 1
+        PhotoStore.max_disk_mb = 0
+        folder = PhotoStore.root / "uncertain"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "legacy-full.jpg").write_bytes(jpeg(8, 8))
+        legacy = {
+            "id": "legacy",
+            "timestamp": "2026-11-15T18:00:00+00:00",
+            "label": "cat",
+            "confidence": 0.6,
+            "bbox": [0, 0, 4, 4],
+            "lighting": "day",
+            "class": None,
+            "source": "manual",
+            "bytes": 20,
+            "files": {"full": "uncertain/legacy-full.jpg", "crop": None, "debug": None},
+        }
+        (PhotoStore.root / "manifest.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+        PhotoStore.rebuild_index()
+        self.assertEqual(PhotoStore._count, 1)
+        self.assertEqual(PhotoStore.summary()["auto"]["candidates"], 1)
+        newer = PhotoStore.save_auto(jpeg(8, 8), {"confidence": 0.8, "bounding_box_xyxy": (0, 0, 4, 4)})
+        self.assertIsNotNone(newer)
+        self.assertNotIn("legacy", PhotoStore._latest_map_unlocked())
+        self.assertFalse((folder / "legacy-full.jpg").exists())
 
     def test_camera_gap_is_logged_once_and_then_recovers(self):
         CameraHealth.start(0, "2026-11-15T19:11:30+01:00")

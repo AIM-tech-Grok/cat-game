@@ -47,7 +47,7 @@ Set lighting (day, lamp, low, other) before a capture. That value is stored with
 
 `on_detect_all` runs only when at least one box is above the confidence threshold, so a dark empty scene produces no detection messages. The preview JPEG still updates on each camera-preview message, and the negative button reads that JPEG.
 
-With auto-capture off, a cat in view is saved about once a second so you can label it, and that save shares its throttle with the negative button. With auto-capture on, only a `cat` box at or above the confidence threshold is saved, about every 0.5 s, which is close to the detector's ~0.6 s per result. Other classes, including a steady `oven` false positive, are ignored.
+With auto-capture off, a cat at or above 0.5 is still saved about once a second so you can label it. That save is an automatic candidate (`source` `auto_candidate`), not a button press. With auto-capture on, the same kind of cat is saved about every 0.5 s with `source` `auto`. Other classes, including a steady `oven` false positive, are ignored. Only Capture negative is a user-triggered save.
 
 Counts on the page are class by lighting. The `uncertain` row is the unlabelled queue. It is not training data.
 
@@ -57,9 +57,11 @@ Counts on the page are class by lighting. The `uncertain` row is the unlabelled 
 
 Turn it on from the page when the camera can be left running in daylight. There is no infrared or night path. The switch is sent as `set_auto`. While it is on, the detection callback only queues a save: the queue holds two frames and drops the rest if disk work falls behind, so the callback does not wait on the filesystem.
 
-Each saved shot is the brick's latest preview JPEG (the same frame the callback already received; `Camera.capture()` is not called), plus a crop of the highest-confidence cat box. It lands in `uncertain/` with `class` null, `label` `cat`, and `source` `auto`, so it can be sorted later and is not training data until you label it. Labelling clears it from the prune list. Photos you labelled, and shots taken with auto-capture off, are never deleted to free space.
+Each saved shot is the brick's latest preview JPEG (the same frame the callback already received; `Camera.capture()` is not called), plus a crop of the highest-confidence cat box. It lands in `uncertain/` with `class` null and `label` `cat`. `source` is `auto` when the toggle is on and `auto_candidate` when the labelling flow saved it. Neither is training data until you label it.
 
-The storage guard keeps a running count and byte total of unlabelled auto shots only. Manual negatives, session captures, and anything you have labelled do not count toward the cap and are never deleted to free space. It does not rescan the directory or rewrite the manifest on each save. When a new auto save would pass the cap, the oldest unlabelled `source: auto` shots are removed in one batch (files deleted, and a `deleted` line appended per id). Defaults are 300 auto photos and 200 MB of those files. `/summary` reports that auto count as `auto.photos` and every capture, including manual ones, as `auto.total_photos`.
+The storage guard counts every unlabelled app-initiated shot, both `auto` and `auto_candidate`, toward `max_photos` and `max_disk_mb`. It does not rescan the directory or rewrite the manifest on each save. When a new one would pass the cap, the oldest of those shots are removed in one batch (files deleted, and a `deleted` line appended per id). Grey, Black, or Not a cat on a candidate or an auto shot takes it out of the count and it is never deleted. Capture negative stays out of the count as well. `/summary` reports the budget as `auto.photos`, how many of those are labelling candidates as `auto.candidates`, and every capture as `auto.total_photos`.
+
+An older manifest line with `source` `manual` or no `source`, `class` null, `label` `cat`, and a file under `uncertain/` is treated as a labelling candidate. That is the shape this app used to write for detector hits. A user negative has `class` `negative`, so it is not rewritten into that shape. Anything else old is left as it is.
 
 Settings live in `config.yaml` next to `app.yaml` (unknown keys in `app.yaml` are rejected by the CLI). Environment variables override the file:
 
